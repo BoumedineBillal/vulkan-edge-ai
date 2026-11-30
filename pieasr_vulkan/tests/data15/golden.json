@@ -1,0 +1,17 @@
+{
+ "1272-128104-0000": {
+  "crc": "d67c9326",
+  "greedy": "Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his gospel.",
+  "beam4": "Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his gospel."
+ },
+ "1272-128104-0001": {
+  "crc": "c15fc1e5",
+  "greedy": "nor is Mr. Quilter's manner less interesting than his matter.",
+  "beam4": "nor is Mr. Quilter's manner less interesting than his matter."
+ },
+ "1272-128104-0008": {
+  "crc": "bc3e000b",
+  "greedy": "As for etchings, there are of two kinds British and foreign.",
+  "beam4": "As for etchings, there are of two kinds, British and foreign."
+ }
+}

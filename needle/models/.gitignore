@@ -1,0 +1,5 @@
+# big model files: run scripts/get_models.ps1 (downloads them and builds the .bin)
+*.safetensors
+*.bin
+tokenizer.model
+tokenizer.vocab

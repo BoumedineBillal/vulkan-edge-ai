@@ -1,0 +1,18 @@
+// embed.comp - x = emb[token] * sqrt(768), copied to the 4 mHC lanes. 1 workgroup.
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { int ew, es; } pc;   // int8 rows (uint offset), row scales (float offset)
+
+void main() {
+    int tok = par[P_TOK];
+    float s = wf[pc.es + tok] * sqrt(768.0);           // row scale * sqrt(d_model)
+    for (int i = int(gl_LocalInvocationID.x); i < 768; i += 256) {
+        uint w = wq[pc.ew + tok * 192 + (i >> 2)];    // 192 words per row
+        float v = float(q8(w, i & 3)) * s;
+        for (int n = 0; n < 4; n++) act[A_ST + n * 768 + i] = v;
+    }
+}

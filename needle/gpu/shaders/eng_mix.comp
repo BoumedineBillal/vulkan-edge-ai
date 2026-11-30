@@ -1,0 +1,39 @@
+#version 450
+// eng_mix.comp - engram: value conv over time + gate, added to x. 1 workgroup.
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+//   ev    = sum_j taps[j] * v_raw[t - 3j]      (4 taps, dilation 3, ring of 10 positions)
+//   alpha = sigmoid(<rms_unit(x), rms_unit(ek)> / sqrt(768));   x += alpha * ev
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#define WG 256u
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { int taps, ring; } pc;
+shared float red[256];
+#include "reduce.glsl"
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int t = par[P_POS];
+    float ev[3];
+    float sxx = 0.0, skk = 0.0, sxk = 0.0;
+    for (int k = 0; k < 3; k++) {                       // 3 values per thread (768 / 256)
+        int i = tid + 256 * k;
+        float acc = 0.0;
+        for (int j = 0; j < 4; j++) {                   // dilated causal conv
+            int p = t - 3 * j;
+            if (p < 0) break;
+            acc += wf[pc.taps + j * 768 + i] * act[pc.ring + (p % 10) * 768 + i];
+        }
+        ev[k] = acc;
+        float x = act[A_X + i], e = act[A_EK + i];
+        sxx += x * x;
+        skk += e * e;
+        sxk += x * e;
+    }
+    float rx = 1.0 / sqrt(wg_sum(sxx) / 768.0 + 1e-6);  // rms_unit factors
+    float rk = 1.0 / sqrt(wg_sum(skk) / 768.0 + 1e-6);
+    float d = wg_sum(sxk) * rx * rk;                    // dot of the two unit-rms vectors
+    float alpha = sigm(d / sqrt(768.0));
+    for (int k = 0; k < 3; k++) act[A_X + tid + 256 * k] += alpha * ev[k];
+}

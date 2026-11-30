@@ -1,0 +1,89 @@
+#version 450
+// hada.comp - Hadamard MLP on h, x += MLP(h), then the mHC lane update. 1 workgroup.
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+//   cond = 1 + softmax(h @ cond_v) @ cond_u
+//   z = d1*h (pad 1024) -> kron(w0,w1) -> perm1 -> silu(d2*cond*z + b2) -> kron(w2,w3) -> d3*perm2
+//     -> kron(w4,w5) -> d4 * first 768                kron(a, b): Z (32x32) -> A^T Z B
+//   y = x + mlp - u;  lane[i] = sum_j hres[i][j] lane[j] + hpost[i] * y
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#define WG 256u
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { int d1, d2, b2, d3, d4, w, cv, cu, p1, p2; } pc;
+shared float red[256];
+#include "reduce.glsl"
+shared float z[1024];
+shared float tt[1024];
+shared float y[1024];
+shared float cc[8];
+
+// y = A^T z B  with A = wf[a..], B = wf[b..]  (each 32x32, row-major)
+void kron(int a, int b) {
+    for (int o = int(gl_LocalInvocationID.x); o < 1024; o += 256) {
+        int k = o >> 5, j = o & 31;
+        float acc = 0.0;
+        for (int i = 0; i < 32; i++) acc += wf[a + i * 32 + k] * z[i * 32 + j];
+        tt[o] = acc;
+    }
+    barrier();
+    for (int o = int(gl_LocalInvocationID.x); o < 1024; o += 256) {
+        int k = o >> 5, l = o & 31;
+        float acc = 0.0;
+        for (int j = 0; j < 32; j++) acc += tt[k * 32 + j] * wf[b + j * 32 + l];
+        y[o] = acc;
+    }
+    barrier();
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    // 1) condition weights: softmax of 8 dot products
+    for (int r = 0; r < 8; r++) {
+        float part = 0.0;
+        for (int i = tid; i < 768; i += 256) part += wf[pc.cv + r * 768 + i] * act[A_H + i];
+        float s = wg_sum(part);
+        if (tid == 0) cc[r] = s;
+    }
+    barrier();
+    if (tid == 0) {
+        float m = cc[0];
+        for (int r = 1; r < 8; r++) m = max(m, cc[r]);
+        float s = 0.0;
+        for (int r = 0; r < 8; r++) {
+            cc[r] = exp(cc[r] - m);
+            s += cc[r];
+        }
+        for (int r = 0; r < 8; r++) cc[r] /= s;
+    }
+    // 2) z = d1 * h, padded to 1024
+    for (int i = tid; i < 1024; i += 256) z[i] = i < 768 ? wf[pc.d1 + i] * act[A_H + i] : 0.0;
+    barrier();
+    kron(pc.w, pc.w + 1024);
+    // 3) permute, condition, silu
+    for (int i = tid; i < 1024; i += 256) {
+        float zi = y[int(wq[pc.p1 + i])];
+        float cond = 1.0;
+        for (int r = 0; r < 8; r++) cond += cc[r] * wf[pc.cu + r * 1024 + i];
+        float a = wf[pc.d2 + i] * cond * zi + wf[pc.b2 + i];
+        z[i] = a * sigm(a);
+    }
+    barrier();
+    kron(pc.w + 2048, pc.w + 3072);
+    for (int i = tid; i < 1024; i += 256) z[i] = wf[pc.d3 + i] * y[int(wq[pc.p2 + i])];
+    barrier();
+    kron(pc.w + 4096, pc.w + 5120);
+    // 4) block output minus its input, then the new lanes (each thread owns whole columns: in place is safe)
+    for (int i = tid; i < 768; i += 256) {
+        float yy = (act[A_X + i] + wf[pc.d4 + i] * y[i]) - act[A_U + i];
+        float s0 = act[A_ST + i], s1 = act[A_ST + 768 + i], s2 = act[A_ST + 1536 + i], s3 = act[A_ST + 2304 + i];
+        for (int n = 0; n < 4; n++) {
+            float acc = 0.0;
+            acc += act[A_COEF + 8 + n * 4 + 0] * s0;
+            acc += act[A_COEF + 8 + n * 4 + 1] * s1;
+            acc += act[A_COEF + 8 + n * 4 + 2] * s2;
+            acc += act[A_COEF + 8 + n * 4 + 3] * s3;
+            act[A_ST + n * 768 + i] = acc + act[A_COEF + 4 + n] * yy;
+        }
+    }
+}

@@ -1,0 +1,57 @@
+#version 450
+// attn_prep.comp - causal conv (3 taps) on raw q|k|v, per-head ZCRMSNorm + RoPE, append k, v to the cache.
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+// 1 workgroup. RoPE cos / sin come from the CPU (par), so they are bit-exact with the CPU reference.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { int qt, kt, vt, qn, kn, layer; } pc;
+shared float z[800];      // conv output q(576) | k(96) | v(128)
+shared float rr[14];      // 1 / rms of the 12 q heads and the 2 k heads
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int t = par[P_POS], ctx = par[P_CTX];
+    int ring = A_QKVR + pc.layer * 2400;                // [3][800] raw q|k|v of this layer
+    // 1) conv over time: z[t] = sum_j taps[j] * raw[t - j]
+    for (int i = tid; i < 800; i += 256) {
+        float acc = 0.0;
+        for (int j = 0; j < 3; j++) {
+            if (t - j < 0) break;
+            float tap = i < 576 ? wf[pc.qt + j * 576 + i]
+                      : i < 672 ? wf[pc.kt + j * 96 + i - 576] : wf[pc.vt + j * 128 + i - 672];
+            acc += tap * act[ring + ((t - j) % 3) * 800 + i];
+        }
+        z[i] = acc;
+    }
+    barrier();
+    // 2) rms of each head (48 values): q heads 0..11, k heads 12..13 are contiguous in z
+    if (tid < 14) {
+        float ss = 0.0;
+        for (int i = 0; i < 48; i++) ss += z[tid * 48 + i] * z[tid * 48 + i];
+        rr[tid] = 1.0 / sqrt(ss / 48.0 + 1e-6);
+    }
+    barrier();
+    // 3) norm + split-half rotation, 24 pairs per head
+    int kb = A_KC + (pc.layer * ctx + t) * 96;          // k cache slot of this position
+    for (int p = tid; p < 14 * 24; p += 256) {
+        int hh = p / 24, i = p % 24, b = hh * 48;
+        int sc = hh < 12 ? pc.qn : pc.kn;
+        float r = rr[hh];
+        float x1 = (1.0 + wf[sc + i]) * z[b + i] * r;
+        float x2 = (1.0 + wf[sc + i + 24]) * z[b + i + 24] * r;
+        float c = intBitsToFloat(par[P_COS + i]), s = intBitsToFloat(par[P_SIN + i]);
+        float o1 = x1 * c - x2 * s, o2 = x2 * c + x1 * s;
+        if (hh < 12) {
+            act[A_Q + b + i] = o1;
+            act[A_Q + b + i + 24] = o2;
+        } else {
+            act[kb + (hh - 12) * 48 + i] = o1;
+            act[kb + (hh - 12) * 48 + i + 24] = o2;
+        }
+    }
+    // 4) v goes to the cache as is
+    int vb = A_KC + 20 * ctx * 96 + (pc.layer * ctx + t) * 128;
+    for (int i = tid; i < 128; i += 256) act[vb + i] = z[672 + i];
+}

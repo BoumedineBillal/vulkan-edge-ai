@@ -1,0 +1,12 @@
+[
+ {"name": "set_flashlight", "description": "Turn the phone flashlight on or off.",
+  "parameters": {"type": "object", "properties": {"on": {"type": "boolean", "description": "true = on, false = off"}}, "required": ["on"]}},
+ {"name": "open_app", "description": "Open an app on the phone by its name.",
+  "parameters": {"type": "object", "properties": {"app": {"type": "string", "description": "app name, for example camera, youtube, settings"}}, "required": ["app"]}},
+ {"name": "set_volume", "description": "Set the media volume of the phone in percent.",
+  "parameters": {"type": "object", "properties": {"level": {"type": "integer", "description": "volume from 0 to 100"}}, "required": ["level"]}},
+ {"name": "set_alarm", "description": "Set an alarm clock.",
+  "parameters": {"type": "object", "properties": {"hour": {"type": "integer", "description": "hour 0-23"}, "minute": {"type": "integer", "description": "minute 0-59"}, "label": {"type": "string", "description": "alarm name"}}, "required": ["hour", "minute"]}},
+ {"name": "call_contact", "description": "Call a person from the contacts.",
+  "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "contact name"}}, "required": ["name"]}}
+]

@@ -1,0 +1,160 @@
+#version 450
+// cq_tiles.comp (v6) - the integer tiles of the 2/4-bit product (phase 2 of pq_linear_int_io) on the GPU.
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+//
+// Same math as pq_tile16_n (engine/src/kernels/c/tile.c) -> the same bits as the CPU:
+//   for each group g (in order: the saturating add depends on the order):
+//     acc = 32 + sum_k W[o, g*G + k] * xq[t, g*G + k]        (int8 x int8, sum of G <= 128 terms)
+//     p   = ((acc >> 6) * n16[rb, g, i]) >> sar[g, t]
+//     y   = sat32(y + p)
+//
+// Why float is exact here: every product is an integer |w*x| <= 127*127 = 16129, and every partial sum
+// |acc| <= 32 + 128 * 16129 = 2064544 < 2^24 = 16777216, so fp32 holds all of them with no rounding:
+// fma on these values gives the exact integer. acc is turned back into int before the shifts.
+//
+// History (Mali-G52 MP1, bench = 1024 x 1024 product, G = 128, T = 16 / T = 64):
+//   v1  one thread per (row, frame); code read + LUT lookup for every multiply          55 s audio: 114 s
+//   v2  one workgroup per row block for ALL frames (16 frames / thread)                  55 s audio: 129 s
+//   v3  one workgroup per (row block, 16 frames), int8 weights in shared memory          ~0.9 GMAC/s
+//   v4  int8 -> float vec4 in shared memory; every workgroup decodes the 2/4-bit codes   ~1.4 GMAC/s
+//   v5  codes decoded to int8 ONCE on the CPU at upload (gpu_tiles.c, decode_w8); 4 rows x 4 frames
+//       register tile per thread, packed int8 in shared memory                          2.6 - 3.2 GMAC/s
+//       (measured: Mali shared memory cost follows the BYTES loaded; float vec4 in shared = 1.2 GMAC/s)
+//   v6  NO shared memory, no barriers: each thread reads its weights and inputs straight from global
+//       memory. On Mali, shared memory goes through the same load/store cache as global memory, so the
+//       copy to shared was pure extra work; the 16 threads that read the same x hit the cache.
+//       weights in shared + x in shared 2.9 / 3.2, weights global 3.9 / 4.5, all global 5.3 / 6.1 GMAC/s
+//
+// Thread map (64 threads):  rq = lid % 16 -> rows   x*64 + 4*rq .. +3
+//                           fq = lid / 16 -> frames y*16 + 4*fq .. +3
+//
+// Limits (checked on the host, gpu_tiles.c): G <= 128, G % 16 == 0 (so IN % 16 == 0).
+//
+// Built twice (scripts/build_*): cq_tiles.spv, and with -DDENSE dense_tiles.spv = the plain int8 product of
+// dense_int8.c (pq_tile16): acc[t, o] = sum_k W[o, k] * xq[t, k] over ALL K (one group, G = IN <= 512:
+// |acc| <= 512 * 16129 < 2^24, still exact), written as int32 [out/16][T][16]; no norms, no shifts, no y0.
+
+#extension GL_EXT_control_flow_attributes : enable   // [[unroll]] hints
+
+layout(local_size_x = 64) in;
+
+// ---- sizes (must match gpu_tiles.c)
+#define RB   64          // rows per workgroup (gpu_tiles.c pads the weights to a multiple of this)
+#define TB   16          // frames per workgroup
+#define SB   16          // inputs per step (= the smallest group size, so a group always ends on a step)
+
+// ---- buffers (byte data is packed 4 per uint)
+layout(binding = 0) readonly  buffer W8    { uvec4 w8[];   };  // int8 weights [out/4][in][4]: 1 uint = 4 rows
+                                                               //   seen as uvec4 = 4 inputs x 4 rows
+layout(binding = 1) readonly  buffer N16   { uint  n16[];  };  // int16 norms [rb][g][16], 2 per uint
+layout(binding = 2) readonly  buffer Xq    { uint  xq[];   };  // int8 inputs [T][in], 4 per uint
+layout(binding = 3) readonly  buffer Sar   { uint  sar[];  };  // uint8 shifts [ng][T], 4 per uint
+layout(binding = 4) readonly  buffer Y0    { int   y0[];   };  // start value per row [out]
+layout(binding = 5) writeonly buffer Y32   { int   y32[];  };  // result [out/16][T][16]
+
+layout(push_constant) uniform P {
+    uint T;      // frames
+    uint IN;     // inputs
+    uint G;      // group size (multiple of 16, <= 128)
+    uint NG;     // groups = IN / G
+    uint OUTG;   // rows done on the GPU (multiple of 16); rows past it are not read or written
+};
+
+// 4 signed bytes of a uint -> vec4
+vec4 bytes4(uint u) {
+    int s = int(u);
+    return vec4(bitfieldExtract(s, 0, 8), bitfieldExtract(s, 8, 8),
+                bitfieldExtract(s, 16, 8), bitfieldExtract(s, 24, 8));
+}
+
+// int32 add that saturates like the CPU (no wrap-around), 4 lanes at once
+ivec4 sat_add4(ivec4 a, ivec4 b) {
+    ivec4 s = a + b;                                            // wraps on overflow
+    bvec4 hi = bvec4(uvec4(greaterThanEqual(a, ivec4(0))) & uvec4(greaterThanEqual(b, ivec4(0))) &
+                     uvec4(lessThan(s, ivec4(0))));             // + + -> -  : overflow up
+    bvec4 lo = bvec4(uvec4(lessThan(a, ivec4(0))) & uvec4(lessThan(b, ivec4(0))) &
+                     uvec4(greaterThanEqual(s, ivec4(0))));     // - - -> +  : overflow down
+    s = mix(s, ivec4( 2147483647), hi);
+    return mix(s, ivec4(-2147483647 - 1), lo);
+}
+
+// norm n16 of global row o, group g (0 for rows past OUTG: never written)
+int norm(uint o, uint g) {
+    uint ni = ((o >> 4) * NG + g) * 16u + (o & 15u);           // index in [rb][g][16]
+    return o < OUTG ? bitfieldExtract(int(n16[ni >> 1]), int((ni & 1u) * 16u), 16) : 0;
+}
+
+// one row of the tile at the end of group g: y += ((acc >> 6) * n) >> s  (4 frames), then acc = 32
+#ifdef DENSE
+#define FINISH(Y, A, R) { Y = ivec4(A); }   // dense: the sum itself (one group = all inputs)
+#define ACC0 0.0                            // no rounding term
+#else
+#define FINISH(Y, A, R) { int nn = norm(r0 + R, g); \
+                          Y = sat_add4(Y, ((ivec4(A) >> 6) * nn) >> sv); A = vec4(ACC0); }
+#define ACC0 32.0                           // +32 = rounding of >> 6
+#endif
+
+// one input: component C of W (4 rows at that input), byte B of the 4 frame uints in Xi
+// -> 4 rows x 4 frames = 16 fma, exact (integers < 2^24)
+#define MAC(C, B) { vec4 w = bytes4(W.C); vec4 x = vec4(bitfieldExtract(Xi, B, 8)); \
+                    a0 = fma(vec4(w.x), x, a0); a1 = fma(vec4(w.y), x, a1); \
+                    a2 = fma(vec4(w.z), x, a2); a3 = fma(vec4(w.w), x, a3); }
+
+void main() {
+    // NOTE: the 4x4 tile lives in NAMED registers (a0..a3, y0r..y3r), no arrays: the Mali compiler can put
+    // a register array indexed in a loop it does not unroll into slow stack memory.
+    uint lid  = gl_LocalInvocationID.x;         // thread 0..63
+    uint rq   = lid & 15u;                      // row quad of this thread
+    uint fq   = lid >> 4;                       // frame quad of this thread
+    uint r0   = gl_WorkGroupID.x * RB + rq * 4u;   // first row of this thread
+    uint tf   = gl_WorkGroupID.y * TB + fq * 4u;   // first frame of this thread
+    uint IN4  = IN / 4u;                        // uints per input frame = uvec4 per weight row quad
+    uvec4 tv  = uvec4(tf) + uvec4(0u, 1u, 2u, 3u);   // the 4 frames of this thread
+    uvec4 tc  = min(tv, uvec4(T - 1u));         // same, clamped (frames past T: computed, not written)
+
+    // ---- where this thread reads: its row quad in w8, its 4 frame rows in xq
+    uint wrow = (r0 / 4u) * IN4;                // uvec4 index of (row quad, inputs 0..3)
+    uint x0 = tc.x * IN4, x1 = tc.y * IN4, x2 = tc.z * IN4, x3 = tc.w * IN4;
+
+    // ---- running sums: one ivec4 (4 frames) per row (dense: not read, set at the end)
+#ifdef DENSE
+    ivec4 y0r = ivec4(0), y1r = ivec4(0), y2r = ivec4(0), y3r = ivec4(0);
+#else
+    ivec4 y0r = ivec4(r0 + 0u < OUTG ? y0[r0 + 0u] : 0);
+    ivec4 y1r = ivec4(r0 + 1u < OUTG ? y0[r0 + 1u] : 0);
+    ivec4 y2r = ivec4(r0 + 2u < OUTG ? y0[r0 + 2u] : 0);
+    ivec4 y3r = ivec4(r0 + 3u < OUTG ? y0[r0 + 3u] : 0);
+#endif
+
+    // ---- dot products of the current group: one vec4 (4 frames) per row; +32 = rounding of >> 6
+    vec4 a0 = vec4(ACC0), a1 = vec4(ACC0), a2 = vec4(ACC0), a3 = vec4(ACC0);
+
+    for (uint kb = 0u; kb < IN; kb += SB) {     // 16 inputs per step
+        [[unroll]] for (uint j = 0u; j < SB / 4u; j++) {
+            uint k4 = kb / 4u + j;              // uint of 4 inputs: 4k4 .. 4k4+3
+            uvec4 W  = w8[wrow + k4];           // 4 inputs x 4 rows (one 16-byte load)
+            ivec4 Xi = ivec4(xq[x0 + k4], xq[x1 + k4], xq[x2 + k4], xq[x3 + k4]);   // 4 frames x 4 inputs
+            MAC(x, 0) MAC(y, 8) MAC(z, 16) MAC(w, 24)   // 64 fma for 5 loads
+        }
+        uint kend = kb + SB;                    // inputs done so far
+        if (kend % G == 0u) {                   // a group ends here (same for the whole workgroup)
+#ifndef DENSE
+            uint g = kend / G - 1u;
+            uvec4 si = uvec4(g * T) + tc;       // shifts of (g, 4 frames)
+            ivec4 sv = ivec4((uvec4(sar[si.x >> 2], sar[si.y >> 2], sar[si.z >> 2], sar[si.w >> 2])
+                              >> ((si & 3u) * 8u)) & 255u);
+#endif
+            FINISH(y0r, a0, 0u)
+            FINISH(y1r, a1, 1u)
+            FINISH(y2r, a2, 2u)
+            FINISH(y3r, a3, 3u)
+        }
+    }
+
+    // ---- write the result (layout [out/16][T][16]), frames past T and rows past OUTG skipped
+#define PUT(Y, R, C) if (r0 + R < OUTG && tv.C < T) \
+        y32[(((r0 + R) >> 4) * T + tv.C) * 16u + ((r0 + R) & 15u)] = Y.C;
+#define PUT4(Y, R) PUT(Y, R, x) PUT(Y, R, y) PUT(Y, R, z) PUT(Y, R, w)
+    PUT4(y0r, 0u) PUT4(y1r, 1u) PUT4(y2r, 2u) PUT4(y3r, 3u)
+}

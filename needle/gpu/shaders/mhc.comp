@@ -1,0 +1,76 @@
+// mhc.comp - mHC: coefficients of one layer from the 4 lanes, then the block input u. 1 workgroup.
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+//   nx = rms_unit(lanes)  (3072 values);  pr = phi @ nx  (24 rows, int8)
+//   hpre = sigmoid(a0 pr[0:4] + b + lane bias), hpost = 2 sigmoid(...), hres = sinkhorn(a2 pr[8:24] + b)
+//   u = sum_n hpre[n] * lane[n]   -> act[A_U] and act[A_X]
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#define WG 256u
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { int pw, ps, a, b, lane; } pc;
+shared float red[256];
+#include "reduce.glsl"
+shared float pr[24];
+shared float cf[24];      // hpre[4] hpost[4] hres[16]
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    // 1) rms of the 3072 lane values
+    float ss = 0.0;
+    for (int i = tid; i < 3072; i += 256) {
+        float v = act[A_ST + i];
+        ss += v * v;
+    }
+    float r = 1.0 / sqrt(wg_sum(ss) / 3072.0 + 1e-6);
+    // 2) the 24 projections (768 words per row, 3 per thread)
+    for (int row = 0; row < 24; row++) {
+        float acc = 0.0;
+        for (int k = tid; k < 768; k += 256) {
+            uint wd = wq[pc.pw + row * 768 + k];
+            int c = A_ST + k * 4;
+            acc += float(q8(wd, 0)) * (act[c] * r) + float(q8(wd, 1)) * (act[c + 1] * r) +
+                   float(q8(wd, 2)) * (act[c + 2] * r) + float(q8(wd, 3)) * (act[c + 3] * r);
+        }
+        float t = wg_sum(acc);
+        if (tid == 0) pr[row] = wf[pc.ps + row] * t;
+    }
+    barrier();
+    // 3) coefficients (tiny: one thread)
+    if (tid == 0) {
+        float A0 = wf[pc.a], A1 = wf[pc.a + 1], A2 = wf[pc.a + 2];
+        for (int n = 0; n < 4; n++) {
+            cf[n] = sigm(A0 * pr[n] + wf[pc.b + n] + (n == pc.lane ? 4.0 : -4.0));
+            cf[4 + n] = 2.0 * sigm(A1 * pr[4 + n] + wf[pc.b + 4 + n] + (n == pc.lane ? 0.0 : -4.0));
+        }
+        float k[16];
+        for (int i = 0; i < 16; i++) k[i] = A2 * pr[8 + i] + wf[pc.b + 8 + i];
+        for (int it = 0; it < 20; it++) {             // Sinkhorn: rows then columns, log domain
+            for (int i = 0; i < 4; i++) {
+                float m = max(max(k[i * 4], k[i * 4 + 1]), max(k[i * 4 + 2], k[i * 4 + 3]));
+                float s = 0.0;
+                for (int j = 0; j < 4; j++) s += exp(k[i * 4 + j] - m);
+                float lse = m + log(s);
+                for (int j = 0; j < 4; j++) k[i * 4 + j] -= lse;
+            }
+            for (int j = 0; j < 4; j++) {
+                float m = max(max(k[j], k[4 + j]), max(k[8 + j], k[12 + j]));
+                float s = 0.0;
+                for (int i = 0; i < 4; i++) s += exp(k[i * 4 + j] - m);
+                float lse = m + log(s);
+                for (int i = 0; i < 4; i++) k[i * 4 + j] -= lse;
+            }
+        }
+        for (int i = 0; i < 16; i++) cf[8 + i] = exp(k[i]);
+        for (int i = 0; i < 24; i++) act[A_COEF + i] = cf[i];
+    }
+    barrier();
+    // 4) u = sum_n hpre[n] * lane[n]
+    for (int i = tid; i < 768; i += 256) {
+        float acc = 0.0;
+        for (int n = 0; n < 4; n++) acc += cf[n] * act[A_ST + n * 768 + i];
+        act[A_U + i] = acc;
+        act[A_X + i] = acc;
+    }
+}

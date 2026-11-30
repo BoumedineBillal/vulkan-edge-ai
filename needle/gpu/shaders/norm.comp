@@ -1,0 +1,31 @@
+// norm.comp - ZCRMSNorm of 768 values: out = (1 + scale) * v / sqrt(mean(v^2) + 1e-6). 1 workgroup.
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+// mode 0: v = act[in];  mode 1: v = mean of the 4 mHC lanes (final norm)
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#define WG 256u
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { int src, scale, dst, mode; } pc;
+shared float red[256];
+#include "reduce.glsl"
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    float v[3];
+    float ss = 0.0;
+    for (int k = 0; k < 3; k++) {                    // 3 values per thread
+        int i = tid + 256 * k;
+        if (pc.mode == 1)
+            v[k] = (((act[A_ST + i] + act[A_ST + 768 + i]) + act[A_ST + 1536 + i]) + act[A_ST + 2304 + i]) * 0.25;
+        else
+            v[k] = act[pc.src + i];
+        ss += v[k] * v[k];
+    }
+    float r = 1.0 / sqrt(wg_sum(ss) / 768.0 + 1e-6);
+    for (int k = 0; k < 3; k++) {
+        int i = tid + 256 * k;
+        act[pc.dst + i] = (1.0 + wf[pc.scale + i]) * v[k] * r;
+    }
+}

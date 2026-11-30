@@ -1,0 +1,22 @@
+#version 450
+// eng_gather.comp - engram: fetch the 6 table rows of this position (128 int8 each) -> e[768]. 1 workgroup.
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+// The rows (n-gram hashes) are computed by the CPU (it has the tokens) and given in par[P_EROW..].
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { int tq, ts; } pc;    // table int8 (uint offset in et), row scales (float offset in wf)
+
+void main() {
+    for (int o = int(gl_LocalInvocationID.x); o < 768; o += 256) {
+        int k = o >> 7, i = o & 127;                    // table k, element i
+        int row = par[P_EROW + k];                      // global row (k * 18432 + idx), or -1
+        float e = 0.0;                                  // n-gram starts before t = 0: zero
+        if (row >= 0) {
+            uint w = et[pc.tq + row * 32 + (i >> 2)];   // 32 words (128 int8) per row
+            e = float(q8(w, i & 3)) * wf[pc.ts + row];
+        }
+        act[A_E + o] = e;
+    }
+}

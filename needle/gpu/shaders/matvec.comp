@@ -1,0 +1,45 @@
+// matvec.comp - y[r] = s[r] * sum_c q[r][c] * x[c]   (int8 weights, 768 input columns, float32 math)
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+// 128 threads = 16 rows x 8 threads; the input vector is loaded once into shared memory.
+// Output: act[] (dst 0) or logits[] (dst 1). ring_n > 0: write into slot (pos % ring_n) of a time ring.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { int w, s, x, y, rows, cols, dst, ring_n, ring_stride; } pc;
+
+shared float xs[768];
+shared float part[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (int i = int(tid); i < pc.cols; i += 128) xs[i] = act[pc.x + i];
+    barrier();
+
+    int r = int(gl_WorkGroupID.x) * 16 + int(tid >> 3);   // my row
+    int j = int(tid & 7u);                                // my lane in the row (0..7)
+    float acc = 0.0;
+    if (r < pc.rows) {
+        int nw = pc.cols >> 2;                            // words per row
+        int base = pc.w + r * nw;
+        for (int k = j; k < nw; k += 8) {                 // 8 threads read 8 neighbour words
+            uint wd = wq[base + k];
+            int c = k * 4;
+            acc += float(q8(wd, 0)) * xs[c] + float(q8(wd, 1)) * xs[c + 1] +
+                   float(q8(wd, 2)) * xs[c + 2] + float(q8(wd, 3)) * xs[c + 3];
+        }
+    }
+    part[tid] = acc;
+    barrier();
+    for (uint st = 4u; st > 0u; st >>= 1u) {             // sum the 8 partial sums of the row
+        if (uint(j) < st) part[tid] += part[tid + st];
+        barrier();
+    }
+    if (j == 0 && r < pc.rows) {
+        float v = wf[pc.s + r] * part[tid];
+        int o = pc.y + r + (pc.ring_n > 0 ? (par[P_POS] % pc.ring_n) * pc.ring_stride : 0);
+        if (pc.dst == 1) logits[o] = v;
+        else act[o] = v;
+    }
+}

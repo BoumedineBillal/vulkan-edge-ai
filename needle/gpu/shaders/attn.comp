@@ -1,0 +1,43 @@
+#version 450
+// attn.comp - GQA attention, one query head per workgroup (12 workgroups x 64 threads), gated output.
+// Author: Billal Boumedine - https://github.com/BoumedineBillal
+// SPDX-License-Identifier: Apache-2.0
+//   s[p] = <q, k[p]> / sqrt(48) for p = 0..t;  w = softmax(s);  o = sum_p w[p] v[p];  o *= sigmoid(gate)
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#define WG 64u
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC { int layer; } pc;
+shared float red[64];
+#include "reduce.glsl"
+shared float qs[48];
+shared float sc[1024];    // scores, then weights (max_ctx <= 1024)
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int h = int(gl_WorkGroupID.x), g = h / 6;          // query head, its kv head
+    int t = par[P_POS], ctx = par[P_CTX];
+    if (tid < 48) qs[tid] = act[A_Q + h * 48 + tid];
+    barrier();
+    int kb = A_KC + pc.layer * ctx * 96 + g * 48;
+    float scale = 1.0 / sqrt(48.0);
+    float mx = -1e30;
+    for (int p = tid; p <= t; p += 64) {               // scores (each thread owns its own p)
+        float d = 0.0;
+        for (int i = 0; i < 48; i++) d += qs[i] * act[kb + p * 96 + i];
+        sc[p] = d * scale;
+        mx = max(mx, sc[p]);
+    }
+    float m = wg_max(mx);
+    float sum = 0.0;
+    for (int p = tid; p <= t; p += 64) {
+        float e = exp(sc[p] - m);
+        sc[p] = e;
+        sum += e;
+    }
+    float S = wg_sum(sum);                             // its barriers also publish sc[]
+    int vb = A_KC + 20 * ctx * 96 + pc.layer * ctx * 128 + g * 64 + tid;
+    float acc = 0.0;
+    for (int p = 0; p <= t; p++) acc += (sc[p] / S) * act[vb + p * 128];
+    act[A_O + h * 64 + tid] = acc * sigm(act[A_G + h * 64 + tid]);
+}
