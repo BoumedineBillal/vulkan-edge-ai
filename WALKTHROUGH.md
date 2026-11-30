@@ -5,6 +5,14 @@ not, and how you can check the numbers yourself. It takes about 10 minutes to re
 
 Billal Boumedine - https://github.com/BoumedineBillal
 
+## Where this comes from
+
+For two years I worked on AI on microcontrollers (ESP32-P4). On a $5 chip with 768 KB of fast
+RAM, nothing works by default. You have to know where every byte goes and every cycle is spent.
+It forced me to learn the corners of optimization: quantization down to 2 bits, integer-only
+math, memory tiling, hand-written SIMD. This project takes that experience to the next level
+of hardware: phone GPUs.
+
 ## 1. The goal
 
 I wanted to see how far a cheap phone GPU can go for real AI work, without big runtimes.

@@ -3,6 +3,11 @@
 Small AI models running on a cheap phone GPU, written from scratch in C and Vulkan compute shaders.
 No llama.cpp, no ML framework, no Android Studio project. Just C, GLSL and a few build scripts.
 
+**TL;DR:** two small AI models, about 150 MB together, that let you control a phone with just your voice.
+- a speech model turns your voice into text in real time
+- a tool-calling model turns that text into actions
+- a small program reads those actions and runs them on the phone
+
 <p align="center">
   <img src="docs/demo.gif" alt="A voice command going through the app: microphone, Kroko ASR, Needle 3, Android action" width="100%">
 </p>
@@ -11,6 +16,10 @@ real app layout and output format (<code>docs/make_demo_gif.py</code>), not a sc
 
 The phone I use is a Samsung A21s: Mali-G52 MP1 GPU, Vulkan 1.1, Android 12. It is a slow, low-end
 phone, and that is the point. If it runs well here, it runs well almost anywhere.
+
+I chose Vulkan because it is portable: the same shaders run on phone GPUs from any vendor,
+on desktop GPUs, and even on a CPU through a software driver like SwiftShader.
+I have only tested on the A21s so far.
 
 The end result is a voice agent that works fully offline:
 
